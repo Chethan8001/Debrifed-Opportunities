@@ -297,41 +297,74 @@ def scrape_html_page(url: str, category: str, source_label: str) -> list[dict[st
         api_items = scrape_unstop_competitions(category)
         if api_items:
             return api_items
+
     response = SESSION.get(url, timeout=20)
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
     main = soup.find("main") or soup.find(id=re.compile(r"content|main", re.I)) or soup
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    category_signals = {
+        "Call for Papers": ("call for papers", "call for paper", "cfp", "paper submission", "research paper", "abstract submission"),
+        "Call for Blogs": ("call for blogs", "call for blog", "blog submission", "blog writing", "write for us", "guest post"),
+        "Essay": ("essay competition", "essay contest", "essay writing competition", "essay submission"),
+        "Case Competition": ("case competition", "case challenge", "business case competition", "case study competition"),
+    }
+
     for anchor in main.find_all("a", href=True):
-        title = " ".join(anchor.get_text(" ", strip=True).split())
         href = urljoin(url, anchor["href"].strip())
-        if len(title) < 12 or href in seen or not href.startswith(("http://", "https://")):
+        if not href.startswith(("http://", "https://")) or href in seen:
             continue
         if urlparse(href).netloc == urlparse(url).netloc and urlparse(href).path.rstrip("/") == urlparse(url).path.rstrip("/"):
             continue
+
         card = anchor.find_parent(["article", "li"])
         if card is None:
             parent = anchor
-            for _ in range(4):
+            for _ in range(5):
                 parent = parent.parent
                 if not parent or getattr(parent, "name", "") in ("main", "body", "html"):
                     break
                 txt = parent.get_text(" ", strip=True)
-                if 40 <= len(txt) <= 900:
+                if 40 <= len(txt) <= 1200:
                     card = parent
                     break
-        context = card.get_text(" ", strip=True) if card else title
-        context = " ".join(context.split())
-        if is_irrelevant_item(title, context, href, category):
+        context = " ".join((card.get_text(" ", strip=True) if card else anchor.get_text(" ", strip=True)).split())
+        title = " ".join(anchor.get_text(" ", strip=True).split())
+        if card:
+            heading = card.find(["h1", "h2", "h3", "h4"])
+            heading_text = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
+            if len(heading_text) >= 12:
+                title = heading_text
+        if len(title) < 8 or any(term in title.lower() for term in ("privacy policy", "terms and conditions", "contact us", "about us")):
             continue
+        if not any(term in title.lower() or term in context.lower() for term in category_signals.get(category, ())):
+            continue
+        if any(term in title.lower() for term in ("certificate course", "certification course", "webinar", "workshop", "bootcamp", "masterclass")):
+            continue
+
         deadline = parse_deadline(context, today_ist()) or parse_deadline(title, today_ist())
+        detail_text = context
+        # Listing cards often omit deadlines; inspect the linked opportunity page as a fallback.
+        if not deadline and urlparse(href).netloc == urlparse(url).netloc:
+            try:
+                detail_response = SESSION.get(href, timeout=12)
+                if detail_response.ok:
+                    detail_soup = BeautifulSoup(detail_response.text, "html.parser")
+                    detail_main = detail_soup.find("main") or detail_soup.find(id=re.compile(r"content|main", re.I)) or detail_soup
+                    detail_text = " ".join(detail_main.get_text(" ", strip=True).split())
+                    deadline = parse_deadline(detail_text, today_ist()) or parse_deadline(title + " " + detail_text, today_ist())
+            except Exception as exc:
+                print(f"[DETAIL] Could not inspect {href}: {exc}")
+
         if not deadline or deadline < today_ist():
             continue
         seen.add(href)
-        items.append({"title": title[:160], "category": category, "source": source_label,
+        items.append({
+            "title": title[:160], "category": category, "source": source_label,
             "deadline": deadline.isoformat(), "url": href,
-            "details": context[:150] + ("..." if len(context) > 150 else "")})
+            "details": (detail_text[:150] + ("..." if len(detail_text) > 150 else ""))
+        })
     return items
 
 def fetch_source(url: str, category: str) -> list[dict[str, Any]]:
