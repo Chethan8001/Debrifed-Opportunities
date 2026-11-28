@@ -1,4 +1,4 @@
-﻿import json
+import json
 import os
 import re
 import threading
@@ -185,28 +185,171 @@ def parse_deadline(text: str, ref_date: date) -> date | None:
     return None
 
 def is_irrelevant_item(title: str, context_text: str, url: str, category: str) -> bool:
-    title = " ".join(title.split()).lower()
-    context = " ".join(context_text.split()).lower()
-    course_terms = ("certificate course", "certification course", "certificate programme",
-        "certificate program", "mooc", "diploma", "bootcamp", "masterclass",
-        "training programme", "training program", "webinar", "workshop", "course on",
-        "enrolment", "enrollment")
-    if any(term in title for term in course_terms):
+    """Reject obvious non-opportunities, not legitimate listings whose title omits the category phrase."""
+    title_l = " ".join(title.split()).lower()
+    context_l = " ".join(context_text.split()).lower()
+    if len(title_l) < 8:
         return True
-    signals = {
-        "Call for Papers": ("call for papers", "paper submission", "research paper", "abstract submission"),
-        "Call for Blogs": ("call for blogs", "blog submission", "blog writing", "write for us", "guest post"),
-        "Essay": ("essay competition", "essay contest", "essay writing competition", "essay submission"),
-        "Case Competition": ("case competition", "case challenge", "business case competition", "case study competition"),
-    }
-    if not any(term in title or term in context for term in signals.get(category, ())):
+    if any(term in title_l for term in (
+        "privacy policy", "terms and conditions", "contact us", "about us",
+        "cookie policy", "login", "sign in", "register now"
+    )):
         return True
-    if len(title) < 12 or any(term in title for term in ("privacy policy", "terms and conditions", "contact us", "about us")):
+    # Exclude courses only when the title itself clearly advertises one.
+    course_terms = (
+        "certificate course", "certification course", "certificate programme",
+        "certificate program", "mooc", "diploma course", "bootcamp",
+        "masterclass", "training programme", "training program", "webinar",
+        "workshop", "online course", "short-term course"
+    )
+    if any(term in title_l for term in course_terms):
         return True
-    path = urlparse(url).path.lower()
-    if any(part in path for part in ("/author/", "/tag/", "/category/", "/page/")):
+    path = urlparse(url).path.lower().rstrip("/")
+    if any(part in path for part in (
+        "/author/", "/tag/", "/category/", "/resource_category/",
+        "/page/", "/feed", "/wp-json/", "/search/"
+    )):
         return True
+    # The source URL is already a category-specific archive. Do not require
+    # every article title/card to repeat "call for papers/blogs" verbatim.
     return False
+
+
+def _is_listing_permalink(href: str, source_url: str) -> bool:
+    parsed = urlparse(href)
+    if parsed.scheme not in ("http", "https"):
+        return False
+    path = parsed.path.lower().rstrip("/")
+    if not path or path == urlparse(source_url).path.lower().rstrip("/"):
+        return False
+    if any(x in path for x in (
+        "/category/", "/resource_category/", "/tag/", "/author/",
+        "/page/", "/feed", "/wp-json/", "/privacy", "/contact",
+        "/about", "/login", "/register"
+    )):
+        return False
+    if parsed.netloc.lower().replace("www.", "") != urlparse(source_url).netloc.lower().replace("www.", ""):
+        return False
+    return True
+
+
+def scrape_html_page(url: str, category: str, source_label: str) -> list[dict[str, Any]]:
+    if "unstop.com" in url and category == "Case Competition":
+        api_items = scrape_unstop_competitions(category)
+        if api_items:
+            return api_items
+
+    response = SESSION.get(url, timeout=25)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    main = soup.find("main") or soup.find(id=re.compile(r"content|main", re.I)) or soup
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    ref_date = today_ist()
+
+    # Work card-by-card first. Archive pages often omit category phrases from
+    # individual titles, so the category of the supplied archive is trusted.
+    cards = main.find_all(["article", "li"])
+    if not cards:
+        cards = []
+        for anchor in main.find_all("a", href=True):
+            parent = anchor
+            for _ in range(5):
+                parent = parent.parent
+                if not parent or getattr(parent, "name", "") in ("main", "body", "html"):
+                    break
+                txt = parent.get_text(" ", strip=True)
+                if 60 <= len(txt) <= 1800:
+                    cards.append(parent)
+                    break
+
+    unique_cards = []
+    card_ids = set()
+    for card in cards:
+        marker = id(card)
+        if marker not in card_ids:
+            card_ids.add(marker)
+            unique_cards.append(card)
+
+    for card in unique_cards:
+        context = " ".join(card.get_text(" ", strip=True).split())
+        heading = card.find(["h1", "h2", "h3", "h4", "h5"])
+        title = " ".join(heading.get_text(" ", strip=True).split()) if heading else ""
+        anchors = card.find_all("a", href=True)
+        if not title:
+            for a in anchors:
+                candidate = " ".join(a.get_text(" ", strip=True).split())
+                if len(candidate) >= 8:
+                    title = candidate
+                    break
+
+        # Prefer the heading's own permalink; otherwise select a same-site
+        # article permalink, never the archive/category/navigation URL.
+        preferred = []
+        if heading:
+            heading_link = heading.find("a", href=True)
+            if heading_link:
+                preferred.append(heading_link)
+            heading_parent = heading.find_parent("a", href=True)
+            if heading_parent:
+                preferred.append(heading_parent)
+        preferred.extend(anchors)
+        article_url = ""
+        for a in preferred:
+            candidate_url = urljoin(url, a["href"].strip())
+            if _is_listing_permalink(candidate_url, url):
+                article_url = candidate_url
+                break
+
+        if not title or not article_url or article_url in seen:
+            continue
+        if is_irrelevant_item(title, context, article_url, category):
+            continue
+
+        detail_text = context
+        deadline = parse_deadline(context, ref_date) or parse_deadline(title, ref_date)
+
+        # Always inspect the actual article when the card does not expose a
+        # deadline. Many SCC/LegalBites/Lawcademy cards only show a short teaser.
+        try:
+            detail_response = SESSION.get(article_url, timeout=15)
+            if detail_response.ok:
+                detail_soup = BeautifulSoup(detail_response.text, "html.parser")
+                detail_main = (
+                    detail_soup.find("article")
+                    or detail_soup.find("main")
+                    or detail_soup.find(id=re.compile(r"content|main", re.I))
+                    or detail_soup
+                )
+                article_text = " ".join(detail_main.get_text(" ", strip=True).split())
+                if article_text:
+                    detail_text = article_text
+                    deadline = deadline or parse_deadline(article_text, ref_date)
+                # Use the article's canonical title when available.
+                article_heading = detail_main.find(["h1", "h2"])
+                if article_heading:
+                    article_title = " ".join(article_heading.get_text(" ", strip=True).split())
+                    if 8 <= len(article_title) <= 240:
+                        title = article_title
+        except Exception as exc:
+            print(f"[DETAIL] Could not inspect {article_url}: {exc}")
+
+        # Keep valid category listings even if the deadline is absent or written
+        # in an unsupported format. The UI will display "Deadline not specified".
+        if deadline and deadline < ref_date:
+            continue
+
+        seen.add(article_url)
+        items.append({
+            "title": title[:200],
+            "category": category,
+            "source": source_label,
+            "deadline": deadline.isoformat() if deadline else None,
+            "url": article_url,
+            "details": (detail_text[:220] + ("..." if len(detail_text) > 220 else ""))
+        })
+
+    return items
 
 def scrape_rss(url: str, category: str, source_label: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
@@ -283,7 +426,7 @@ def scrape_unstop_competitions(category: str) -> list[dict[str, Any]]:
                 "title": title[:160],
                 "category": category,
                 "source": "Unstop",
-                "deadline": dl.isoformat(),
+                "deadline": dl.isoformat() if dl else None,
                 "url": full_url,
                 "details": f"Organiser: {org}",
             })
@@ -423,17 +566,19 @@ def sync_data() -> dict[str, Any]:
                 u = item["url"].strip()
                 if not u:
                     continue
-                try:
-                    d = date.fromisoformat(item["deadline"])
-                except ValueError:
-                    continue
-                if d < today:
-                    continue
+                raw_deadline = item.get("deadline")
+                if raw_deadline:
+                    try:
+                        d = date.fromisoformat(raw_deadline)
+                    except (ValueError, TypeError):
+                        d = None
+                    if d and d < today:
+                        continue
                 if any(existing["url"] == u for existing in cat_items):
                     continue
                 cat_items.append(item)
 
-            cat_items.sort(key=lambda x: (x["deadline"], x["title"].lower()))
+            cat_items.sort(key=lambda x: (x.get("deadline") or "9999-12-31", x["title"].lower()))
             grouped[cat] = cat_items
             total_active += len(cat_items)
 
@@ -597,9 +742,11 @@ PAGE_HTML = r"""<!DOCTYPE html>
 
       visibleCats.forEach((cat) => {
         const list = ((data.categories && data.categories[cat]) || [])
-          .filter((x) => x.deadline && x.deadline >= today)
+          .filter((x) => !x.deadline || x.deadline >= today)
           .sort((a, b) => {
-            if (a.deadline !== b.deadline) return a.deadline.localeCompare(b.deadline);
+            if (!a.deadline && b.deadline) return 1;
+            if (a.deadline && !b.deadline) return -1;
+            if (a.deadline !== b.deadline) return (a.deadline || "").localeCompare(b.deadline || "");
             return a.title.localeCompare(b.title);
           });
 
@@ -607,7 +754,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
         sec.className = "box";
         const bodyRows = list.map((x) => `
           <tr>
-            <td class="dl">${esc(formatDeadline(x.deadline))}</td>
+            <td class="dl">${x.deadline ? esc(formatDeadline(x.deadline)) : "Deadline not specified"}</td>
             <td><span class="tag">${esc(x.source)}</span></td>
             <td><strong>${esc(x.title)}</strong>${x.details ? `<span class="sub">${esc(x.details)}</span>` : ""}</td>
             <td><a class="link" href="${safeLink(x.url)}" target="_blank" rel="noopener noreferrer">Open -></a></td>
