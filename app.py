@@ -48,7 +48,6 @@ CATEGORY_SOURCES: dict[str, list[str]] = {
         "https://thelawcademy.in/resource_category/call-for-blogs/page/3/",
         "https://lawlit.in/papers-and-publications",
         "https://www.lawof.in/category/call-for-blogs",
-        "https://www.legalbites.in/categories/opportunities/call-for-papers",
     ],
     "Essay": [
         "https://www.lawctopus.com/category/opportunities-events/essay-competitions/",
@@ -150,66 +149,62 @@ def save_cache(snapshot: dict[str, Any]) -> None:
 
 
 def parse_deadline(text: str, ref_date: date) -> date | None:
+    """Parse only deadline-labelled dates. Never roll an undated past date into next year."""
     if not text:
         return None
-
-    norm = re.sub(r"[\u2010-\u2015]", "-", text)
-    norm = re.sub(r"\b(\d{1,2})(st|nd|rd|th)\b", r"\1", norm, flags=re.IGNORECASE)
-
-    month_names = (
-        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
-        r"[a-z]*"
+    normalized = re.sub(r"[\u2010-\u2015]", "-", text)
+    normalized = re.sub(r"\b(\d{1,2})(st|nd|rd|th)\b", r"\1", normalized, flags=re.I)
+    labels = re.compile(
+        r"(?:deadline|last date(?: of submission)?|submit by|submission deadline|"
+        r"submission closes|closes on|registration ends|registration deadline|due on|due date)"
+        r"\s*[:\-–—]?\s*([^.;|]{3,55})", re.I
     )
-
-    candidates: list[str] = []
-    patterns = [
-        rf"(?:deadline|last date|submit by|closes on|registration ends|due on|last date of submission|submission deadline|before|on or before)[:\s\-]*([A-Za-z0-9,./\- ]{{4,34}})",
-        rf"\b(\d{{1,2}}\s+{month_names}(?:[\s,]+(?:\d{{4}}|\d{{2}}))?)\b",
-        rf"\b({month_names}\s+\d{{1,2}}(?:[\s,]+(?:\d{{4}}|\d{{2}}))?)\b",
-        r"\b(\d{1,2}[/\-.]\d{1,2}[/\-.](?:\d{4}|\d{2}))\b",
-        r"\b(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})\b",
-    ]
-
-    for pat in patterns:
-        for match in re.findall(pat, norm, flags=re.IGNORECASE):
-            cand = re.split(r"\s+(?:by|at|on|for|in)\s+", match.strip(), maxsplit=1)[0]
-            cand = re.split(
-                r"\s+-\s+(?=\d{1,2}\s+" + month_names + r"|" + month_names + r"\s+\d{1,2})",
-                cand,
-                maxsplit=1,
-            )[0]
-            cand = cand.strip(" ,.-:/")
-            if cand:
-                candidates.append(cand)
-
-    default_dt = datetime(ref_date.year, ref_date.month, ref_date.day)
-
-    for cand in candidates:
-        has_4digit_year = bool(re.search(r"\b(19|20)\d{2}\b", cand))
-        has_2digit_year = bool(re.search(r"[/\-.]\d{2}$|\s+\d{2}$", cand))
-        try:
-            dt = date_parser.parse(cand, fuzzy=True, dayfirst=True, default=default_dt).date()
-            if has_2digit_year and not has_4digit_year:
-                dt = dt.replace(year=_normalize_year(dt.year % 100))
-            elif not has_4digit_year and not has_2digit_year and dt < ref_date:
-                dt = dt.replace(year=ref_date.year + 1)
-            if 2025 <= dt.year <= 2030:
+    month = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    date_re = re.compile(
+        rf"\b(?:\d{{1,2}}\s+{month}(?:\s*,?\s*\d{{2,4}})?|"
+        rf"{month}\s+\d{{1,2}}(?:\s*,?\s*\d{{2,4}})?|"
+        r"\d{1,2}[/. -]\d{1,2}[/. -]\d{2,4}|\d{4}-\d{1,2}-\d{1,2})\b", re.I
+    )
+    for label in labels.finditer(normalized):
+        for match in date_re.finditer(label.group(1)):
+            candidate = match.group(0).strip()
+            explicit_year = bool(re.search(r"\b(?:19|20)\d{2}\b|[/.-]\d{2,4}$", candidate))
+            try:
+                dt = date_parser.parse(candidate, dayfirst=True, fuzzy=False,
+                    default=datetime(ref_date.year, 1, 1)).date()
+            except (ValueError, OverflowError):
+                continue
+            if not explicit_year:
+                if dt < ref_date:
+                    continue
+                dt = dt.replace(year=ref_date.year)
+            if 2025 <= dt.year <= ref_date.year + 2:
                 return dt
-        except (ValueError, OverflowError):
-            continue
-
     return None
 
-
 def is_irrelevant_item(title: str, context_text: str, url: str, category: str) -> bool:
-    combined = f"{title} {context_text} {url}".lower()
-    if any(kw in combined for kw in EXCLUDE_COURSE_KEYWORDS):
+    title = " ".join(title.split()).lower()
+    context = " ".join(context_text.split()).lower()
+    course_terms = ("certificate course", "certification course", "certificate programme",
+        "certificate program", "mooc", "diploma", "bootcamp", "masterclass",
+        "training programme", "training program", "webinar", "workshop", "course on",
+        "enrolment", "enrollment")
+    if any(term in title for term in course_terms):
         return True
-    if category == "Call for Blogs":
-        if "course" in title.lower() or "webinar" in title.lower() or "workshop" in title.lower():
-            return True
+    signals = {
+        "Call for Papers": ("call for papers", "paper submission", "research paper", "abstract submission"),
+        "Call for Blogs": ("call for blogs", "blog submission", "blog writing", "write for us", "guest post"),
+        "Essay": ("essay competition", "essay contest", "essay writing competition", "essay submission"),
+        "Case Competition": ("case competition", "case challenge", "business case competition", "case study competition"),
+    }
+    if not any(term in title or term in context for term in signals.get(category, ())):
+        return True
+    if len(title) < 12 or any(term in title for term in ("privacy policy", "terms and conditions", "contact us", "about us")):
+        return True
+    path = urlparse(url).path.lower()
+    if any(part in path for part in ("/author/", "/tag/", "/category/", "/page/")):
+        return True
     return False
-
 
 def scrape_rss(url: str, category: str, source_label: str) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
@@ -268,7 +263,14 @@ def scrape_unstop_competitions(category: str) -> list[dict[str, Any]]:
             if not raw_end:
                 continue
             try:
-                dl = date_parser.isoparse(raw_end).astimezone(IST).date()
+                # Date-only strings should not shift across midnight through timezone conversion.
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(raw_end).strip()):
+                    dl = date.fromisoformat(str(raw_end).strip())
+                else:
+                    parsed = date_parser.isoparse(str(raw_end))
+                    if parsed.tzinfo:
+                        parsed = parsed.astimezone(IST)
+                    dl = parsed.date()
             except Exception:
                 dl = parse_deadline(raw_end, today)
             if not dl or dl < today:
@@ -293,52 +295,42 @@ def scrape_html_page(url: str, category: str, source_label: str) -> list[dict[st
         api_items = scrape_unstop_competitions(category)
         if api_items:
             return api_items
-
+    response = SESSION.get(url, timeout=20)
+    response.raise_for_status()
+    soup = BeautifulSoup(response.text, "html.parser")
+    main = soup.find("main") or soup.find(id=re.compile(r"content|main", re.I)) or soup
     items: list[dict[str, Any]] = []
-    ref_date = today_ist()
-    r = SESSION.get(url, timeout=15)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
-
-    main_area = soup.find(["main"]) or soup
-    seen_links: set[str] = set()
-
-    for a in main_area.find_all("a", href=True):
-        title = " ".join(a.get_text(" ", strip=True).split())
-        href = urljoin(url, a["href"].strip())
-        if len(title) < 10 or href in seen_links:
+    seen: set[str] = set()
+    for anchor in main.find_all("a", href=True):
+        title = " ".join(anchor.get_text(" ", strip=True).split())
+        href = urljoin(url, anchor["href"].strip())
+        if len(title) < 12 or href in seen or not href.startswith(("http://", "https://")):
             continue
-        if not href.startswith(("http://", "https://")):
+        if urlparse(href).netloc == urlparse(url).netloc and urlparse(href).path.rstrip("/") == urlparse(url).path.rstrip("/"):
             continue
-        if href.rstrip("/") == url.rstrip("/"):
+        card = anchor.find_parent(["article", "li"])
+        if card is None:
+            parent = anchor
+            for _ in range(4):
+                parent = parent.parent
+                if not parent or getattr(parent, "name", "") in ("main", "body", "html"):
+                    break
+                txt = parent.get_text(" ", strip=True)
+                if 40 <= len(txt) <= 900:
+                    card = parent
+                    break
+        context = card.get_text(" ", strip=True) if card else title
+        context = " ".join(context.split())
+        if is_irrelevant_item(title, context, href, category):
             continue
-
-        card = a.find_parent(["article", "li", "tr"])
-        if card:
-            context_text = card.get_text(" ", strip=True)
-        else:
-            parent_div = a.find_parent("div")
-            raw_div_text = parent_div.get_text(" ", strip=True) if parent_div else title
-            context_text = raw_div_text[:450] if len(raw_div_text) > 450 else raw_div_text
-
-        if is_irrelevant_item(title, context_text, href, category):
+        deadline = parse_deadline(context, today_ist()) or parse_deadline(title, today_ist())
+        if not deadline or deadline < today_ist():
             continue
-
-        dl = parse_deadline(f"{title} {context_text}", ref_date)
-        if not dl:
-            continue
-
-        seen_links.add(href)
-        items.append({
-            "title": title[:160],
-            "category": category,
-            "source": source_label,
-            "deadline": dl.isoformat(),
-            "url": href,
-            "details": context_text[:150] + ("..." if len(context_text) > 150 else ""),
-        })
+        seen.add(href)
+        items.append({"title": title[:160], "category": category, "source": source_label,
+            "deadline": deadline.isoformat(), "url": href,
+            "details": context[:150] + ("..." if len(context) > 150 else "")})
     return items
-
 
 def fetch_source(url: str, category: str) -> list[dict[str, Any]]:
     domain = urlparse(url).netloc.replace("www.", "")
@@ -394,7 +386,7 @@ def sync_data() -> dict[str, Any]:
             cat_items: list[dict[str, Any]] = []
             for item in raw_by_cat[cat]:
                 u = item["url"].strip()
-                if not u or u in seen_urls:
+                if not u:
                     continue
                 try:
                     d = date.fromisoformat(item["deadline"])
@@ -402,7 +394,8 @@ def sync_data() -> dict[str, Any]:
                     continue
                 if d < today:
                     continue
-                seen_urls.add(u)
+                if any(existing["url"] == u for existing in cat_items):
+                    continue
                 cat_items.append(item)
 
             cat_items.sort(key=lambda x: (x["deadline"], x["title"].lower()))
@@ -616,9 +609,18 @@ PAGE_HTML = r"""<!DOCTYPE html>
     }
     async function load(url = "/api/data", triggerAsync = false) {
       const endpoint = triggerAsync ? "/api/sync" : url;
-      const res = await fetch(endpoint + "?t=" + Date.now());
-      data = await res.json();
-      updateUiState();
+      try {
+        const res = await fetch(endpoint + "?t=" + Date.now(), { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const payload = await res.json();
+        if (!payload || !payload.categories) throw new Error("Invalid server response");
+        data = payload;
+        updateUiState();
+      } catch (err) {
+        document.getElementById("info").textContent = "Unable to load opportunity data.";
+        document.getElementById("app").innerHTML = '<p class="muted">Could not load listings. Please refresh or try again.</p>';
+        console.error("Opportunity feed fetch failed:", err);
+      }
     }
     document.querySelectorAll("#catBar button[data-cat]").forEach((b) => {
       b.addEventListener("click", () => {
