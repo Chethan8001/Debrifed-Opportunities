@@ -69,7 +69,6 @@ EXCLUDE_COURSE_KEYWORDS = (
     "diploma",
     "bootcamp",
     "masterclass",
-    "register by",
     "live sessions",
 )
 
@@ -156,9 +155,11 @@ def parse_deadline(text: str, ref_date: date) -> date | None:
     normalized = re.sub(r"[\u2010-\u2015]", "-", text)
     normalized = re.sub(r"\b(\d{1,2})(st|nd|rd|th)\b", r"\1", normalized, flags=re.I)
     labels = re.compile(
-        r"(?:deadline|last date(?: of submission)?|submit by|submission deadline|"
-        r"submission closes|closes on|registration ends|registration deadline|due on|due date)"
-        r"\s*[:\-–—]?\s*([^.;|]{3,55})", re.I
+        r"(?:deadline|last date(?:\s+(?:of|for)\s+(?:submission|registration|register|applying))?|"
+        r"last date to (?:submit|register|apply)|submit by|submission deadline|deadline for submission|"
+        r"submission closes|closes on|registration ends|registration deadline|registration closes|"
+        r"register by|registration by|apply by|application deadline|application closes|entry deadline|"
+        r"due on|due date)" r"\s*[:\-–—]?\s*([^.;|]{3,70})", re.I
     )
     month = r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
     date_re = re.compile(
