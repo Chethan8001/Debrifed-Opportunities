@@ -48,6 +48,7 @@ CATEGORY_SOURCES: dict[str, list[str]] = {
         "https://thelawcademy.in/resource_category/call-for-blogs/page/3/",
         "https://lawlit.in/papers-and-publications",
         "https://www.lawof.in/category/call-for-blogs",
+        "https://www.legalbites.in/categories/opportunities/call-for-papers",
     ],
     "Essay": [
         "https://www.lawctopus.com/category/opportunities-events/essay-competitions/",
