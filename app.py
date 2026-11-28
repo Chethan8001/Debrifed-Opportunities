@@ -1,4 +1,5 @@
-﻿import json
+﻿import copy
+import json
 import os
 import re
 import threading
@@ -32,7 +33,7 @@ CATEGORIES = [
     "Case Competition",
 ]
 
-# Exclusive sources per category (exact user-provided URLs only)
+# Exclusive sources per category (Essay and Case Competition kept as configured)
 CATEGORY_SOURCES: dict[str, list[str]] = {
     "Call for Papers": [
         "https://www.lawctopus.com/category/opportunities-events/call-for-papers/",
@@ -41,14 +42,13 @@ CATEGORY_SOURCES: dict[str, list[str]] = {
         "https://www.legalbites.in/categories/opportunities/call-for-papers",
         "https://www.scconline.com/blog/post/category/lawschoolnews/callforpapers/",
         "https://thelawcademy.in/resource_category/call-for-papers/",
+        "https://lawlit.in/papers-and-publications",
     ],
     "Call for Blogs": [
         "https://www.lawctopus.com/category/opportunities-events/call-for-blogs/",
         "https://lawbhoomi.com/category/opportunities/call-for-blogs/",
         "https://thelawcademy.in/resource_category/call-for-blogs/page/3/",
-        "https://lawlit.in/papers-and-publications",
         "https://www.lawof.in/category/call-for-blogs",
-        "https://www.legalbites.in/categories/opportunities/call-for-papers",
     ],
     "Essay": [
         "https://www.lawctopus.com/category/opportunities-events/essay-competitions/",
@@ -65,12 +65,73 @@ EXCLUDE_COURSE_KEYWORDS = (
     "3-month course",
     "1-month course",
     "month course on",
-    "law school",
     "diploma",
     "bootcamp",
     "masterclass",
-    "register by",
     "live sessions",
+    "webinar",
+    "workshop",
+)
+
+SKIP_LINK_PATTERNS = (
+    "/category/",
+    "/categories/",
+    "/resource_category/",
+    "/tag/",
+    "/author/",
+    "/page/",
+    "/login",
+    "/signin",
+    "/signup",
+    "/register",
+    "/about",
+    "/contact",
+    "/privacy",
+    "/terms",
+    "#",
+    "javascript:",
+    "mailto:",
+)
+
+SKIP_ANCHOR_TEXTS = {
+    "read more",
+    "learn more",
+    "view more",
+    "know more",
+    "apply now",
+    "register now",
+    "view all",
+    "see all",
+    "next page",
+    "previous page",
+    "older posts",
+    "newer posts",
+}
+
+BLOG_POSITIVE_KEYWORDS = (
+    "blog",
+    "blogs",
+    "op-ed",
+    "oped",
+    "column",
+    "article",
+    "articles",
+    "commentary",
+    "short piece",
+    "post",
+)
+
+PAPER_STRONG_KEYWORDS = (
+    "call for papers",
+    "cfp",
+    "research paper",
+    "journal",
+    "monograph",
+    "symposium",
+    "conference",
+    "colloquium",
+    "volume",
+    "issue",
 )
 
 HEADERS = {
@@ -101,16 +162,21 @@ STATE_LOCK = threading.Lock()
 SYNC_IN_PROGRESS = False
 LAST_SYNC_EPOCH = 0.0
 
-FEED_STATE: dict[str, Any] = {
-    "updated_at": "Syncing...",
-    "today": datetime.now(IST).date().isoformat(),
-    "refresh_hours": REFRESH_HOURS,
-    "syncing": True,
-    "total_active": 0,
-    "sources_ok": 0,
-    "sources_failed": 0,
-    "categories": {c: [] for c in CATEGORIES},
-}
+
+def _empty_feed_state() -> dict[str, Any]:
+    return {
+        "updated_at": "Syncing...",
+        "today": datetime.now(IST).date().isoformat(),
+        "refresh_hours": REFRESH_HOURS,
+        "syncing": True,
+        "total_active": 0,
+        "sources_ok": 0,
+        "sources_failed": 0,
+        "categories": {c: [] for c in CATEGORIES},
+    }
+
+
+FEED_STATE: dict[str, Any] = _empty_feed_state()
 
 
 def today_ist() -> date:
@@ -121,6 +187,14 @@ def _normalize_year(y: int) -> int:
     if 0 <= y <= 99:
         return 2000 + y
     return y
+
+
+def _safe_replace_year(d: date, target_year: int) -> date:
+    try:
+        return d.replace(year=target_year)
+    except ValueError:
+        # Handle Feb 29 on non-leap years -> Feb 28
+        return date(target_year, d.month, 28)
 
 
 def load_cache_if_available() -> None:
@@ -142,7 +216,7 @@ def load_cache_if_available() -> None:
 
 def save_cache(snapshot: dict[str, Any]) -> None:
     try:
-        to_save = dict(snapshot)
+        to_save = copy.deepcopy(snapshot)
         to_save["syncing"] = False
         CACHE_FILE.write_text(json.dumps(to_save, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception as e:
@@ -161,16 +235,27 @@ def parse_deadline(text: str, ref_date: date) -> date | None:
         r"[a-z]*"
     )
 
+    # Prefer explicit deadline cues; only fall back to bare dates if deadline context words exist
+    has_deadline_cue = bool(
+        re.search(
+            r"\b(?:deadline|last date|submit by|submission|closes on|closing|due on|due date|before|on or before|extended)\b",
+            norm,
+            flags=re.IGNORECASE,
+        )
+    )
+
     candidates: list[str] = []
-    patterns = [
-        rf"(?:deadline|last date|submit by|closes on|registration ends|due on|last date of submission|submission deadline|before|on or before)[:\s\-]*([A-Za-z0-9,./\- ]{{4,34}})",
+    explicit_patterns = [
+        rf"(?:deadline|last date|submit by|closes on|closing on|registration ends|due on|due date|last date of submission|submission deadline|before|on or before)[:\s\-]+([A-Za-z0-9,./\- ]{{4,34}})",
+    ]
+    date_patterns = [
         rf"\b(\d{{1,2}}\s+{month_names}(?:[\s,]+(?:\d{{4}}|\d{{2}}))?)\b",
         rf"\b({month_names}\s+\d{{1,2}}(?:[\s,]+(?:\d{{4}}|\d{{2}}))?)\b",
         r"\b(\d{1,2}[/\-.]\d{1,2}[/\-.](?:\d{4}|\d{2}))\b",
         r"\b(\d{4}[/\-.]\d{1,2}[/\-.]\d{1,2})\b",
     ]
 
-    for pat in patterns:
+    for pat in explicit_patterns:
         for match in re.findall(pat, norm, flags=re.IGNORECASE):
             cand = re.split(r"\s+(?:by|at|on|for|in)\s+", match.strip(), maxsplit=1)[0]
             cand = re.split(
@@ -182,6 +267,13 @@ def parse_deadline(text: str, ref_date: date) -> date | None:
             if cand:
                 candidates.append(cand)
 
+    if has_deadline_cue or not candidates:
+        for pat in date_patterns:
+            for match in re.findall(pat, norm, flags=re.IGNORECASE):
+                cand = match.strip(" ,.-:/")
+                if cand:
+                    candidates.append(cand)
+
     default_dt = datetime(ref_date.year, ref_date.month, ref_date.day)
 
     for cand in candidates:
@@ -190,10 +282,10 @@ def parse_deadline(text: str, ref_date: date) -> date | None:
         try:
             dt = date_parser.parse(cand, fuzzy=True, dayfirst=True, default=default_dt).date()
             if has_2digit_year and not has_4digit_year:
-                dt = dt.replace(year=_normalize_year(dt.year % 100))
+                dt = _safe_replace_year(dt, _normalize_year(dt.year % 100))
             elif not has_4digit_year and not has_2digit_year and dt < ref_date:
-                dt = dt.replace(year=ref_date.year + 1)
-            if 2025 <= dt.year <= 2030:
+                dt = _safe_replace_year(dt, ref_date.year + 1)
+            if ref_date.year <= dt.year <= ref_date.year + 3:
                 return dt
         except (ValueError, OverflowError):
             continue
@@ -201,13 +293,48 @@ def parse_deadline(text: str, ref_date: date) -> date | None:
     return None
 
 
-def is_irrelevant_item(title: str, context_text: str, url: str, category: str) -> bool:
+def matches_category_strictly(title: str, context_text: str, url: str, category: str) -> bool:
     combined = f"{title} {context_text} {url}".lower()
+    title_l = title.lower()
+
     if any(kw in combined for kw in EXCLUDE_COURSE_KEYWORDS):
-        return True
+        return False
+
     if category == "Call for Blogs":
-        if "course" in title.lower() or "webinar" in title.lower() or "workshop" in title.lower():
-            return True
+        has_blog_cue = any(kw in combined for kw in BLOG_POSITIVE_KEYWORDS)
+        has_strong_paper_only = (
+            any(kw in title_l for kw in PAPER_STRONG_KEYWORDS)
+            and "blog" not in title_l
+            and "op-ed" not in title_l
+            and "column" not in title_l
+        )
+        has_essay_or_case = any(
+            kw in title_l for kw in ("essay competition", "essay writing", "case competition", "moot")
+        )
+        return has_blog_cue and not has_strong_paper_only and not has_essay_or_case
+
+    if category == "Call for Papers":
+        # Keep paper/journal/publication/conference items; exclude pure blog-only items unless papers/journals are mentioned
+        if "call for blogs" in title_l and "paper" not in title_l and "journal" not in title_l:
+            return False
+        if any(kw in title_l for kw in ("case competition", "moot court")):
+            return False
+        return True
+
+    return True
+
+
+def _is_junk_link(href: str, title: str, page_url: str) -> bool:
+    if not href or not href.startswith(("http://", "https://")):
+        return True
+    href_l = href.lower().strip()
+    if href.rstrip("/") == page_url.rstrip("/"):
+        return True
+    if any(pat in href_l for pat in SKIP_LINK_PATTERNS):
+        return True
+    clean_t = " ".join(title.lower().split())
+    if len(clean_t) < 12 or clean_t in SKIP_ANCHOR_TEXTS:
+        return True
     return False
 
 
@@ -223,13 +350,15 @@ def scrape_rss(url: str, category: str, source_label: str) -> list[dict[str, Any
         link = (node.findtext("link") or "").strip()
         raw_desc = node.findtext("description") or ""
         desc = BeautifulSoup(raw_desc, "html.parser").get_text(" ", strip=True)
-        if not title or not link or is_irrelevant_item(title, desc, link, category):
+        if not title or not link or _is_junk_link(link, title, url):
+            continue
+        if not matches_category_strictly(title, desc, link, category):
             continue
         dl = parse_deadline(f"{title} {desc}", ref_date)
         if not dl:
             continue
         items.append({
-            "title": title,
+            "title": title[:160],
             "category": category,
             "source": source_label,
             "deadline": dl.isoformat(),
@@ -300,28 +429,30 @@ def scrape_html_page(url: str, category: str, source_label: str) -> list[dict[st
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
 
-    main_area = soup.find(["main"]) or soup
+    # Remove nav/header/footer/aside chrome so unrelated navigation links aren't scraped
+    for tag in soup.find_all(["nav", "header", "footer", "aside"]):
+        tag.decompose()
+
+    main_area = soup.find("main") or soup.body or soup
     seen_links: set[str] = set()
 
     for a in main_area.find_all("a", href=True):
+        # Skip anchors inside nav/menu/pagination containers
+        if a.find_parent(["nav", "header", "footer", "aside"]):
+            continue
+
         title = " ".join(a.get_text(" ", strip=True).split())
         href = urljoin(url, a["href"].strip())
-        if len(title) < 10 or href in seen_links:
-            continue
-        if not href.startswith(("http://", "https://")):
-            continue
-        if href.rstrip("/") == url.rstrip("/"):
+        if _is_junk_link(href, title, url) or href in seen_links:
             continue
 
         card = a.find_parent(["article", "li", "tr"])
         if card:
-            context_text = card.get_text(" ", strip=True)
+            context_text = " ".join(card.get_text(" ", strip=True).split())[:500]
         else:
-            parent_div = a.find_parent("div")
-            raw_div_text = parent_div.get_text(" ", strip=True) if parent_div else title
-            context_text = raw_div_text[:450] if len(raw_div_text) > 450 else raw_div_text
+            context_text = title
 
-        if is_irrelevant_item(title, context_text, href, category):
+        if not matches_category_strictly(title, context_text, href, category):
             continue
 
         dl = parse_deadline(f"{title} {context_text}", ref_date)
@@ -345,7 +476,8 @@ def fetch_source(url: str, category: str) -> list[dict[str, Any]]:
     source_label = domain.split(".")[0].title() if domain else "Source"
     if "unstop.com" in url and category == "Case Competition":
         return scrape_unstop_competitions(category)
-    if url.endswith("/feed/") or "rss" in url or "feed" in url:
+    parsed_path = urlparse(url).path.lower()
+    if parsed_path.endswith(("/feed", "/feed/", ".xml", ".rss")) or "rss" in parsed_path:
         return scrape_rss(url, category, source_label)
     return scrape_html_page(url, category, source_label)
 
@@ -354,7 +486,7 @@ def sync_data() -> dict[str, Any]:
     global SYNC_IN_PROGRESS, LAST_SYNC_EPOCH
     with STATE_LOCK:
         if SYNC_IN_PROGRESS:
-            return dict(FEED_STATE)
+            return copy.deepcopy(FEED_STATE)
         SYNC_IN_PROGRESS = True
         FEED_STATE["syncing"] = True
 
@@ -387,14 +519,14 @@ def sync_data() -> dict[str, Any]:
                     sources_failed += 1
                     print(f"[FAIL] {cat} | {url} -> {e}")
 
-        seen_urls: set[str] = set()
         total_active = 0
 
         for cat in CATEGORIES:
+            seen_urls_in_cat: set[str] = set()
             cat_items: list[dict[str, Any]] = []
             for item in raw_by_cat[cat]:
                 u = item["url"].strip()
-                if not u or u in seen_urls:
+                if not u or u in seen_urls_in_cat:
                     continue
                 try:
                     d = date.fromisoformat(item["deadline"])
@@ -402,7 +534,7 @@ def sync_data() -> dict[str, Any]:
                     continue
                 if d < today:
                     continue
-                seen_urls.add(u)
+                seen_urls_in_cat.add(u)
                 cat_items.append(item)
 
             cat_items.sort(key=lambda x: (x["deadline"], x["title"].lower()))
@@ -427,7 +559,7 @@ def sync_data() -> dict[str, Any]:
 
         save_cache(snapshot)
         print(f"[{snapshot['updated_at']}] Active: {total_active} (OK: {sources_ok}, Failed: {sources_failed})")
-        return snapshot
+        return copy.deepcopy(snapshot)
     finally:
         with STATE_LOCK:
             SYNC_IN_PROGRESS = False
@@ -437,7 +569,7 @@ def sync_data() -> dict[str, Any]:
 def trigger_sync_async() -> dict[str, Any]:
     with STATE_LOCK:
         already_running = SYNC_IN_PROGRESS
-        current = dict(FEED_STATE)
+        current = copy.deepcopy(FEED_STATE)
         current["syncing"] = True
 
     if not already_running:
@@ -647,7 +779,7 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/data":
             maybe_refresh_if_stale()
             with STATE_LOCK:
-                payload = dict(FEED_STATE)
+                payload = copy.deepcopy(FEED_STATE)
                 payload["syncing"] = SYNC_IN_PROGRESS
                 raw_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             ctype = "application/json; charset=utf-8"
